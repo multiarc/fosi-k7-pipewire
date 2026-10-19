@@ -27,14 +27,53 @@ NC='\033[0m'
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # Configuration paths
-PIPEWIRE_CONF_DIR="$HOME/.config/pipewire/pipewire.conf.d"
-WIREPLUMBER_LUA_DIR="$HOME/.config/wireplumber/main.lua.d"
-WIREPLUMBER_CONF_DIR="$HOME/.config/wireplumber/wireplumber.conf.d"
+CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
+PIPEWIRE_CONF_DIR="$CONFIG_HOME/pipewire/pipewire.conf.d"
+WIREPLUMBER_LUA_DIR="$CONFIG_HOME/wireplumber/main.lua.d"
+WIREPLUMBER_CONF_DIR="$CONFIG_HOME/wireplumber/wireplumber.conf.d"
 # Files to install
 PIPEWIRE_CONF="10-fosi-audio-k7.conf"
 WIREPLUMBER_LUA_1="51-fosi-audio-k7.lua"
 WIREPLUMBER_LUA_2="52-fosi-audio-k7-profile.lua"
 WIREPLUMBER_CONF="51-fosi-audio-k7.conf"
+
+# Preserve only this package's files before replacement or removal.
+backup_configuration() {
+    local file relative backup_dir=""
+    for file in "$PIPEWIRE_CONF_DIR/$PIPEWIRE_CONF" \
+        "$WIREPLUMBER_LUA_DIR/$WIREPLUMBER_LUA_1" \
+        "$WIREPLUMBER_LUA_DIR/$WIREPLUMBER_LUA_2" \
+        "$WIREPLUMBER_CONF_DIR/$WIREPLUMBER_CONF"; do
+        if [[ -e "$file" || -L "$file" ]]; then
+            if [[ -z "$backup_dir" ]]; then
+                mkdir -p "$CONFIG_HOME/fosi-k7-backups"
+                backup_dir=$(mktemp -d "$CONFIG_HOME/fosi-k7-backups/$(date +%Y%m%d-%H%M%S)-XXXXXX")
+            fi
+            relative="${file#"$CONFIG_HOME/"}"
+            mkdir -p "$backup_dir/$(dirname "$relative")"
+            cp -a -- "$file" "$backup_dir/$relative"
+        fi
+    done
+    if [[ -n "$backup_dir" ]]; then
+        echo "  Previous configuration backed up to: $backup_dir"
+    fi
+}
+
+restart_audio() {
+    # The global rate configuration is read by PipeWire, not WirePlumber.
+    echo "Restarting PipeWire, PipeWire Pulse and WirePlumber (brief audio interruption)..."
+    if systemctl --user restart pipewire pipewire-pulse wireplumber; then
+        echo "  Audio services restarted"
+    else
+        echo "  Could not restart all audio services automatically. Run:"
+        echo "    systemctl --user restart pipewire pipewire-pulse wireplumber"
+    fi
+}
+
+if [[ $# -gt 1 || ( $# -eq 1 && "$1" != "--remove" ) ]]; then
+    echo "Usage: $0 [--remove]" >&2
+    exit 1
+fi
 
 echo -e "${BLUE}═══════════════════════════════════════════════════════════════${NC}"
 echo -e "${BLUE}  Fosi Audio K7 DAC/Amp - PipeWire Configuration Installer${NC}"
@@ -46,6 +85,7 @@ if [[ "${1:-}" == "--remove" ]]; then
     echo -e "${YELLOW}Removing Fosi Audio K7 configuration...${NC}"
     echo ""
     
+    backup_configuration
     rm -f "$PIPEWIRE_CONF_DIR/$PIPEWIRE_CONF" && echo "  Removed: $PIPEWIRE_CONF_DIR/$PIPEWIRE_CONF"
     rm -f "$WIREPLUMBER_LUA_DIR/$WIREPLUMBER_LUA_1" && echo "  Removed: $WIREPLUMBER_LUA_DIR/$WIREPLUMBER_LUA_1"
     rm -f "$WIREPLUMBER_LUA_DIR/$WIREPLUMBER_LUA_2" && echo "  Removed: $WIREPLUMBER_LUA_DIR/$WIREPLUMBER_LUA_2"
@@ -54,8 +94,7 @@ if [[ "${1:-}" == "--remove" ]]; then
     echo ""
     echo -e "${GREEN}Configuration removed successfully!${NC}"
     echo ""
-    echo "Restart WirePlumber to apply changes:"
-    echo "  systemctl --user restart wireplumber"
+    restart_audio
     exit 0
 fi
 
@@ -70,7 +109,7 @@ ERRORS=0
 
 # Check for PipeWire
 if command -v pipewire &> /dev/null; then
-    PIPEWIRE_VERSION=$(pipewire --version 2>/dev/null | head -1 || echo "unknown")
+    PIPEWIRE_VERSION=$(pipewire --version 2>/dev/null | sed -n 's/^Compiled with libpipewire //p')
     echo -e "  ${GREEN}✓${NC} PipeWire installed: $PIPEWIRE_VERSION"
 else
     echo -e "  ${RED}✗${NC} PipeWire not found!"
@@ -81,8 +120,19 @@ fi
 
 # Check for WirePlumber
 if command -v wireplumber &> /dev/null; then
-    WIREPLUMBER_VERSION=$(wireplumber --version 2>/dev/null | head -1 || echo "unknown")
+    WIREPLUMBER_VERSION=$(wireplumber --version 2>/dev/null | sed -n 's/^Compiled with libwireplumber //p')
     echo -e "  ${GREEN}✓${NC} WirePlumber installed: $WIREPLUMBER_VERSION"
+    if [[ ! "$WIREPLUMBER_VERSION" =~ ^([0-9]+)\.([0-9]+)\. ]]; then
+        echo "    Cannot determine WirePlumber configuration format."
+        ERRORS=$((ERRORS + 1))
+    elif (( BASH_REMATCH[1] == 0 && BASH_REMATCH[2] < 4 )); then
+        echo "    WirePlumber 0.4 or newer is required."
+        ERRORS=$((ERRORS + 1))
+    elif (( BASH_REMATCH[1] == 0 && BASH_REMATCH[2] == 4 )); then
+        WIREPLUMBER_FORMAT=lua
+    else
+        WIREPLUMBER_FORMAT=conf
+    fi
 else
     echo -e "  ${RED}✗${NC} WirePlumber not found!"
     echo "    Install WirePlumber. On Ubuntu/Debian:"
@@ -135,25 +185,33 @@ fi
 echo -e "${BLUE}Installing configuration files...${NC}"
 echo ""
 
+# Back up before modifying any installed files.
+backup_configuration
+
 # Create directories
 mkdir -p "$PIPEWIRE_CONF_DIR"
-mkdir -p "$WIREPLUMBER_LUA_DIR"
-mkdir -p "$WIREPLUMBER_CONF_DIR"
 
 # Install PipeWire configuration
 cp "$SCRIPT_DIR/pipewire.conf.d/$PIPEWIRE_CONF" "$PIPEWIRE_CONF_DIR/"
 echo -e "  ${GREEN}✓${NC} Installed: $PIPEWIRE_CONF_DIR/$PIPEWIRE_CONF"
 
-# Install WirePlumber Lua configurations
-cp "$SCRIPT_DIR/wireplumber/main.lua.d/$WIREPLUMBER_LUA_1" "$WIREPLUMBER_LUA_DIR/"
-echo -e "  ${GREEN}✓${NC} Installed: $WIREPLUMBER_LUA_DIR/$WIREPLUMBER_LUA_1"
+# Install only the format supported by the running WirePlumber version.
+if [[ "$WIREPLUMBER_FORMAT" == lua ]]; then
+    mkdir -p "$WIREPLUMBER_LUA_DIR"
+    cp "$SCRIPT_DIR/wireplumber/main.lua.d/$WIREPLUMBER_LUA_1" "$WIREPLUMBER_LUA_DIR/"
+    echo -e "  ${GREEN}✓${NC} Installed: $WIREPLUMBER_LUA_DIR/$WIREPLUMBER_LUA_1"
 
-cp "$SCRIPT_DIR/wireplumber/main.lua.d/$WIREPLUMBER_LUA_2" "$WIREPLUMBER_LUA_DIR/"
-echo -e "  ${GREEN}✓${NC} Installed: $WIREPLUMBER_LUA_DIR/$WIREPLUMBER_LUA_2"
+    cp "$SCRIPT_DIR/wireplumber/main.lua.d/$WIREPLUMBER_LUA_2" "$WIREPLUMBER_LUA_DIR/"
+    echo -e "  ${GREEN}✓${NC} Installed: $WIREPLUMBER_LUA_DIR/$WIREPLUMBER_LUA_2"
+    rm -f "$WIREPLUMBER_CONF_DIR/$WIREPLUMBER_CONF"
+else
 
-# Install WirePlumber .conf configuration
-cp "$SCRIPT_DIR/wireplumber/wireplumber.conf.d/$WIREPLUMBER_CONF" "$WIREPLUMBER_CONF_DIR/"
-echo -e "  ${GREEN}✓${NC} Installed: $WIREPLUMBER_CONF_DIR/$WIREPLUMBER_CONF"
+    # Install WirePlumber .conf configuration
+    mkdir -p "$WIREPLUMBER_CONF_DIR"
+    cp "$SCRIPT_DIR/wireplumber/wireplumber.conf.d/$WIREPLUMBER_CONF" "$WIREPLUMBER_CONF_DIR/"
+    echo -e "  ${GREEN}✓${NC} Installed: $WIREPLUMBER_CONF_DIR/$WIREPLUMBER_CONF"
+    rm -f "$WIREPLUMBER_LUA_DIR/$WIREPLUMBER_LUA_1" "$WIREPLUMBER_LUA_DIR/$WIREPLUMBER_LUA_2"
+fi
 
 echo ""
 
@@ -164,12 +222,7 @@ echo ""
 echo -e "${BLUE}Restarting audio services...${NC}"
 echo ""
 
-if systemctl --user restart wireplumber 2>/dev/null; then
-    echo -e "  ${GREEN}✓${NC} WirePlumber restarted"
-else
-    echo -e "  ${YELLOW}!${NC} Could not restart WirePlumber automatically"
-    echo "    Run manually: systemctl --user restart wireplumber"
-fi
+restart_audio
 
 sleep 2
 
@@ -184,9 +237,12 @@ echo -e "${GREEN}═════════════════════
 echo ""
 echo -e "${BLUE}Installed files:${NC}"
 echo "  • $PIPEWIRE_CONF_DIR/$PIPEWIRE_CONF"
-echo "  • $WIREPLUMBER_LUA_DIR/$WIREPLUMBER_LUA_1"
-echo "  • $WIREPLUMBER_LUA_DIR/$WIREPLUMBER_LUA_2"
-echo "  • $WIREPLUMBER_CONF_DIR/$WIREPLUMBER_CONF"
+if [[ "$WIREPLUMBER_FORMAT" == lua ]]; then
+    echo "  • $WIREPLUMBER_LUA_DIR/$WIREPLUMBER_LUA_1"
+    echo "  • $WIREPLUMBER_LUA_DIR/$WIREPLUMBER_LUA_2"
+else
+    echo "  • $WIREPLUMBER_CONF_DIR/$WIREPLUMBER_CONF"
+fi
 echo ""
 echo -e "${BLUE}Usage:${NC}"
 echo "  • Switch UAC mode: Press the UAC button on the device"
